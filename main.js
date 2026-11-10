@@ -133,7 +133,7 @@ function appOf(contents) {
 
 // A link to another app's page (a Notion page clicked in Claude, say) opens in that app's tab.
 // Sign-in and connect flows stay popups, since the page that opened them is waiting for the answer.
-const AUTH_PATH = /oauth|authori[sz]e|install-integration|login|signin|signup|sso|callback|consent/i;
+const AUTH_PATH = /oauth|authori[sz]e|install-integration|login|signin|signup|sso|callback|consent|popup/i;
 function linkApp(url) {
   let u;
   try { u = new URL(url); } catch { return null; }
@@ -303,6 +303,12 @@ app.on('web-contents-created', (_event, contents) => {
       setTimeout(() => contents.loadURL(url).catch(() => {}), 0); // a navigation started inside this handler is dropped
       return { action: 'deny' };
     }
+    // A sign-in that starts from the app's own site (Notion's "Continue with Google" opens notion.so/googlepopupredirect,
+    // or a blank window it fills in) stays a popup: the tab is waiting for it to report back.
+    let where = '';
+    try { where = new URL(url).pathname + new URL(url).search; } catch {}
+    const popup = { action: 'allow', overrideBrowserWindowOptions: { width: 520, height: 720, autoHideMenuBar: true, backgroundColor: '#ffffff' } };
+    if (url === 'about:blank' || (POPUP_HOSTS.some((re) => re.test(host)) && AUTH_PATH.test(where))) return popup;
     if (mod && OWN_HOSTS[mod]?.test(host)) {
       win?.webContents.send('new-tab', { mod, url });
       return { action: 'deny' };
@@ -312,9 +318,7 @@ app.on('web-contents-created', (_event, contents) => {
       win?.webContents.send('new-tab', { mod: other, url });
       return { action: 'deny' };
     }
-    if (POPUP_HOSTS.some((re) => re.test(host))) {
-      return { action: 'allow', overrideBrowserWindowOptions: { width: 520, height: 720, autoHideMenuBar: true, backgroundColor: '#ffffff' } };
-    }
+    if (POPUP_HOSTS.some((re) => re.test(host))) return popup;
     if (/^https?:/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
