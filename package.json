@@ -1,7 +1,7 @@
 {
   "name": "monodesk",
   "productName": "Monodesk",
-  "version": "0.4.25",
+  "version": "0.4.26",
   "description": "Gmail, Notion, Claude and WhatsApp in one quiet window.",
   "main": "main.js",
   "private": true,

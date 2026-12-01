@@ -5,7 +5,7 @@
 // CPU and memory come from app.getAppMetrics(), matched to each view by its process.
 const { app, BrowserWindow, session, webContents } = require('electron');
 
-const ROWS = ['mail', 'notion', 'cowork', 'code', 'wa', 'cal', 'bridge', 'monodesk'];
+const ROWS = ['mail', 'notion', 'cowork', 'code', 'duet', 'wa', 'cal', 'bridge', 'monodesk'];
 const PARTS = { mail: 'persist:mail', notion: 'persist:notion', claude: 'persist:claude', wa: 'persist:wa' };
 const DISPATCH = /^https?:\/\/127\.0\.0\.1:47800\//;
 
@@ -103,7 +103,9 @@ function start(win) {
 // apps: { webContents id: row } from the window, which knows each app view's app even when its page is a sign-in page.
 function snapshot(apps = {}) {
   const now = Date.now();
-  const told = (c, prev) => (ROWS.includes(apps[c.id]) ? apps[c.id] : rowOf(c, prev));
+  // Anything without a row of its own counts as Monodesk's, so a new app can never empty the whole menu.
+  const fit = (r) => (ROWS.includes(r) ? r : 'monodesk');
+  const told = (c, prev) => (ROWS.includes(apps[c.id]) ? apps[c.id] : fit(rowOf(c, prev)));
   const rows = Object.fromEntries(ROWS.map((r) => [r, { row: r, down: gone[r]?.down || 0, up: gone[r]?.up || 0, cpu: 0, mem: 0, views: 0 }]));
   for (const w of watched.values()) {
     if (w.c.isDestroyed()) continue;

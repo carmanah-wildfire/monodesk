@@ -433,6 +433,28 @@ function watchForUpdates() {
   });
 }
 
+// Downloads. Every one is written to %APPDATA%\Monodesk\downloads-log.txt (when, which app, what), so a download
+// nobody asked for can be traced to its page. An image that starts downloading on its own in Monodesk's first
+// minute (an app's page fetching a picture as an attachment while everything loads) is cancelled, so opening
+// Monodesk never asks to save one. Anything you download yourself after that goes through as usual.
+const STARTED = Date.now();
+const DL_LOG = () => path.join(app.getPath('userData'), 'downloads-log.txt');
+function logDownload(line) {
+  try { fs.appendFileSync(DL_LOG(), `${new Date().toISOString()} ${line}\n`); } catch {}
+}
+function watchDownloads(s, name) {
+  s.on('will-download', (_e, item, wc) => {
+    const url = item.getURL(), mime = item.getMimeType() || '', file = item.getFilename();
+    let page = '';
+    try { page = wc && !wc.isDestroyed() ? wc.getURL() : ''; } catch {}
+    const early = Date.now() - STARTED < 60000;
+    const image = /^image\//i.test(mime) || /\.(png|jpe?g|gif|webp|svg|ico|bmp|avif)$/i.test(file);
+    const block = early && image;
+    logDownload(`${block ? 'BLOCKED' : 'download'} · ${name} · ${mime} · ${file} · from ${page.slice(0, 200)} · ${url.slice(0, 300)}`);
+    if (block) item.cancel();
+  });
+}
+
 updater.ensureConfig();
 
 app.whenReady().then(() => {
@@ -440,7 +462,9 @@ app.whenReady().then(() => {
     session.fromPartition('persist:' + m).setPermissionRequestHandler((_wc, permission, callback) => {
       callback(ALLOWED_PERMISSIONS.includes(permission));
     });
+    watchDownloads(session.fromPartition('persist:' + m), m);
   }
+  watchDownloads(session.defaultSession, 'monodesk');
   nativeTheme.themeSource = 'dark'; // Monodesk opens in Color, with every app in its dark theme
   createWindow();
   makeTray();
