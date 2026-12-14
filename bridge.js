@@ -935,6 +935,19 @@ function audioFrames(b) {
   return Buffer.concat(keep);
 }
 
+/* ---------- important mail ---------- */
+// The filter lives in the Monodesk window (renderer.js importantMail, the same code as the Home mail panel), so it's
+// asked there rather than copied here.
+async function importantMail(n) {
+  const w = BrowserWindow.getAllWindows().find((x) => !x.isDestroyed() && x.webContents.getURL().startsWith('file:'));
+  if (!w) throw Object.assign(new Error('The Monodesk window isn’t open.'), { status: 503 });
+  const max = Math.min(Math.max(parseInt(n, 10) || 5, 1), 5);
+  const r = await w.webContents.executeJavaScript(`importantMail(${max})`, true);
+  if (!r || r.error) return { error: r?.error || 'signed-out' };
+  // Only these three fields leave the window, whatever the page returns. A sender "name" that is really an address is dropped.
+  return { items: (r.items || []).slice(0, max).map((e) => ({ from: /@/.test(String(e.from || '')) ? '' : String(e.from || ''), subject: String(e.subject || ''), when: String(e.when || '') })) };
+}
+
 /* ---------- HTTP ---------- */
 function send(res, code, body, type = 'application/json; charset=utf-8') {
   res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -1013,6 +1026,20 @@ async function handle(req, res) {
         if (p === 'script') return send(res, 200, await agent.script(b.tab, b.code));
       }
       return send(res, 404, { error: 'Not found' });
+    } catch (e) {
+      return send(res, e.status >= 400 && e.status < 600 ? e.status : 500, { error: e.message || 'Something went wrong' });
+    }
+  }
+  // Important unread mail, as the Home mail panel filters it: sender name, subject and time only, at most five.
+  // Read-only, for Claude on this PC: header required, and nothing that came through a proxy (tailscale serve).
+  if (url.pathname === '/api/mail/important') {
+    if (req.method !== 'GET') return send(res, 405, { error: 'Method not allowed' });
+    if (req.headers['x-monodesk'] !== '1') return send(res, 403, { error: 'Forbidden' });
+    if (Object.keys(req.headers).some((h) => h === 'forwarded' || h.startsWith('x-forwarded-') || h.startsWith('tailscale-'))) return send(res, 403, { error: 'Only from this PC' });
+    try {
+      const r = await importantMail(url.searchParams.get('n'));
+      if (r.error) return send(res, 409, { error: r.error === 'asleep' ? 'Mail is asleep in Monodesk. Wake it first.' : 'Sign in to Gmail in the Mail tab.' });
+      return send(res, 200, { items: r.items, at: Date.now() });
     } catch (e) {
       return send(res, e.status >= 400 && e.status < 600 ? e.status : 500, { error: e.message || 'Something went wrong' });
     }

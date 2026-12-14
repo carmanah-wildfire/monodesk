@@ -824,13 +824,26 @@ const shortWhen = (iso) => {
   const today = new Date().toDateString() === d.toDateString();
   return today ? d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 };
+const signalMail = (all) => all.filter((e) => !NOISE.test(`${e.email} ${e.from}`));
+
+// For the bridge's GET /api/mail/important: the same list the Home mail panel shows, in the same order, as sender
+// name, subject and time only (no addresses, snippets or links). n is capped at 5.
+async function importantMail(n) {
+  if (asleep('mail')) return { error: 'asleep' };
+  let all = null;
+  try { all = await S.tabs.mail[0].wv.executeJavaScript(`(${readUnreadMail})()`); } catch {}
+  if (all === null) return { error: 'signed-out' };
+  const max = Math.min(Math.max(parseInt(n, 10) || 5, 1), 5);
+  return { items: signalMail(all).slice(0, max).map((e) => ({ from: e.from || '', subject: e.subject || '', when: e.when || '' })) };
+}
+
 async function refreshMail() {
   const box = $('#q-mail');
   if (asleep('mail')) { box.innerHTML = sleepNote('mail'); $('#mail-sub').textContent = ''; return; }
   let all = null;
   try { all = await S.tabs.mail[0].wv.executeJavaScript(`(${readUnreadMail})()`); } catch {}
   if (all === null) { box.innerHTML = blank('Sign in to Gmail in the Mail tab to see important unread mail here.'); $('#mail-sub').textContent = ''; return; }
-  const top3 = all.filter((e) => !NOISE.test(`${e.email} ${e.from}`)).slice(0, 3);
+  const top3 = signalMail(all).slice(0, 3);
   $('#mail-sub').textContent = all.length ? `${all.length} unread in Primary` : '';
   box.innerHTML = top3.length
     ? top3.map((e) => `<button class="item" data-act="mail-open" data-link="${esc(e.link)}"><div class="t1"><b>${esc(e.from || e.email)}</b><span class="when">${shortWhen(e.when)}</span><span class="reply" data-act="mail-read" data-id="${esc((/message_id=([0-9a-f]+)/i.exec(e.link) || [])[1] || '')}" data-subject="${esc(e.subject)}" title="Mark as read">Mark as read</span></div><div class="t2">${esc(e.subject || '(no subject)')}</div><div class="t3">${esc(e.snippet)}</div></button>`).join('')
