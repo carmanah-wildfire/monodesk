@@ -108,7 +108,56 @@ async function pageSearchNotion(q, n) {
   return { items: items.slice(0, n) };
 }
 
+// A whole Claude Code session (oldest first): what you typed and what Claude wrote back, tool steps left out.
+// The events API pages back from the newest with next_cursor; past maxPages the earliest part is left out (truncated).
+async function pageReadCodeFull(id, maxPages = 40) {
+  const h = { credentials: 'include', headers: { 'anthropic-beta': 'ccr-byoc-2025-07-29', 'anthropic-version': '2023-06-01', 'anthropic-client-platform': 'web_claude_ai' } };
+  let title = '';
+  try { const s = await fetch(`/v1/code/sessions/${id}`, h); if (s.ok) { const j = await s.json(); title = (j.response_shape || j).title || ''; } } catch {}
+  const newest = [];
+  let cursor = '', truncated = false;
+  for (let page = 0; ; page++) {
+    if (page >= maxPages) { truncated = true; break; }
+    const r = await fetch(`/v1/code/sessions/${id}/events?limit=300&sort_order=desc${cursor ? '&cursor=' + encodeURIComponent(cursor) : ''}`, h);
+    if (r.status === 401 || r.status === 403) return { error: 'signed-out' };
+    if (!r.ok) throw new Error(String(r.status));
+    const j = await r.json();
+    newest.push(...(j.data || []));
+    if (!j.next_cursor || !(j.data || []).length) break;
+    cursor = j.next_cursor;
+  }
+  const messages = [];
+  for (const e of newest.reverse()) {
+    const msg = e.payload && e.payload.message;
+    if (!msg || (e.event_type !== 'user' && e.event_type !== 'assistant')) continue;
+    const blocks = typeof msg.content === 'string' ? [{ type: 'text', text: msg.content }] : msg.content || [];
+    if (e.event_type === 'user' && blocks.some((b) => b.type === 'tool_result')) continue;
+    const text = blocks.filter((b) => b.type === 'text' && b.text).map((b) => b.text).join('\n\n').trim();
+    if (!text || /^<(system-reminder|command-|local-command)/.test(text)) continue;
+    const role = e.event_type === 'user' ? 'user' : 'assistant';
+    const last = messages[messages.length - 1];
+    if (last && last.role === role && role === 'assistant') last.text += '\n\n' + text;
+    else messages.push({ role, text });
+  }
+  return { title, messages, truncated };
+}
+
 /* ---------- helpers ---------- */
+// The episode's slug, which becomes its title wherever the podcast list can't read a better one: the title's words
+// (accents folded, a-z and 0-9 only) up to about 50 characters cut on a whole word, then a short random suffix.
+function slugFor(title, taken = new Set()) {
+  const words = String(title || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').replace(/ß/g, 'ss').toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+  let s = '';
+  for (const w of words) { const n = s ? s + '-' + w : w; if (n.length > 50) break; s = n; }
+  if (!s && words.length) s = words[0].slice(0, 50); // one very long word
+  if (!s) s = 'episode';
+  for (let i = 0; ; i++) {
+    const slug = `${s}-${crypto.randomBytes(2).toString('hex')}`;
+    if (!taken.has(slug) || i > 50) return slug;
+  }
+}
+
 function send(res, code, body) {
   if (res.headersSent) return res.destroy();
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -229,18 +278,26 @@ function createPodcasts(d) {
   const limitMs = () => Math.max(10, Math.min(+cfg().podcastMakeLimitMinutes || 120, 24 * 60)) * 6e4;
 
   // Done when the episode shows up in the library; failed when Claude ended without it, or it ran too long.
+  // A job given up on for time (late) still turns done if its episode shows up afterwards.
+  // After a restart only the pid is known, and Windows reuses pids, so a live pid never keeps a job working past the limit.
   function settle(list) {
     let changed = false;
-    for (const j of working()) {
-      const re = new RegExp('^\\d{4}-\\d{2}-\\d{2}-' + j.slug + '$');
-      const ep = list && list.find((e) => re.test(e.id));
-      if (ep) { Object.assign(j, { status: 'done', episode: ep.id, note: 'Ready in the library.' }); changed = true; log(`podcast job ${j.id} done`); continue; }
+    for (const j of jobs.filter((x) => x.status === 'working' || (x.status === 'failed' && x.late))) {
+      const ep = list && list.find((e) => /^\d{4}-\d{2}-\d{2}-/.test(e.id) && e.id.slice(11) === j.slug);
+      if (ep) { Object.assign(j, { status: 'done', episode: ep.id, note: 'Ready in the library.', late: false }); changed = true; log(`podcast job ${j.id} done`); continue; }
+      if (j.status !== 'working') continue;
       if (!j.exited && !children.has(j.id) && !(j.pid && isAlive(j.pid))) { j.exited = now(); changed = true; }
-      if (j.exited && now() - j.exited > GRACE) { Object.assign(j, { status: 'failed', note: 'Claude finished without making the episode. Check the run on the computer.' }); changed = true; log(`podcast job ${j.id} failed: no episode`); continue; }
-      if (now() - j.at > limitMs()) { Object.assign(j, { status: 'failed', note: `It took longer than ${Math.round(limitMs() / 6e4)} minutes, so it was given up on.` }); changed = true; log(`podcast job ${j.id} failed: too long`); }
+      if (j.exited && now() - j.exited > GRACE) { Object.assign(j, { status: 'failed', note: 'Claude finished without making the episode. Its log is on the computer.' }); changed = true; log(`podcast job ${j.id} failed: no episode`); continue; }
+      if (now() - j.at > limitMs()) {
+        const mins = Math.round(limitMs() / 6e4);
+        const still = !j.exited && (children.has(j.id) || (j.pid && isAlive(j.pid)));
+        Object.assign(j, { status: 'failed', late: true, note: still ? `No episode after ${mins} minutes, so this stopped waiting. Claude may still be running on the computer; it was left alone, and its log is there.` : `No episode after ${mins} minutes, so this stopped waiting. Its log is on the computer.` });
+        changed = true; log(`podcast job ${j.id} failed: past the limit`);
+      }
     }
     if (changed) saveJobs();
   }
+  const checkNow = () => episodes().then((r) => settle(r.episodes), () => settle(null));
   let poll = null;
   function watch() {
     if (poll || !working().length) return;
@@ -327,9 +384,12 @@ function createPodcasts(d) {
     const s = String(cfg().podcastSources || '').trim();
     return s && path.isAbsolute(s) ? s : path.join(d.userData, 'podcast-sources');
   }
-  // A Claude conversation as plain text, for the run to read.
-  function asText(title, messages) {
-    const lines = [`# ${str(title, 300) || 'Claude conversation'}`, ''];
+  // A Claude conversation as plain text, for the run to read. The first lines say how much of it is there.
+  function asText(title, messages, kind, truncated) {
+    const what = kind === 'code' ? 'a Claude Code session' : 'a Claude chat';
+    const lines = [`# ${str(title, 300) || 'Claude conversation'}`, '',
+      truncated ? `Saved from ${what}: only the newest part of it, because it was very long. The earliest messages are missing.`
+        : `Saved from ${what}: the whole conversation${kind === 'code' ? '' : ' (the branch that was showing)'}, typed text only, tool steps left out.`, ''];
     for (const m of messages || []) lines.push(m.role === 'user' ? '## You' : '## Claude', '', String(m.text || '').replace(/\r/g, ''), '');
     return lines.join('\n');
   }
@@ -346,7 +406,7 @@ function createPodcasts(d) {
       `Read it in the voice with id ${voice}: pass --voice ${voice} to podcast_tts.py.`,
       `Use the slug ${slug} exactly, so the file is ${slug}.mp3 in the date folder and the episode id is YYYY-MM-DD-${slug}.`,
       'When the audio is made, run publish.py as the skill says, so the episode shows up in the library.',
-      'DK already approved the ElevenLabs credits for this one episode, so don’t stop to ask about them, but make only this one and no other audio.',
+      'The user already approved the ElevenLabs credits for this one episode, so don’t stop to ask about them, but make only this one and no other audio.',
       'Don’t send any message or email.',
     ].join(' ');
   }
@@ -363,6 +423,7 @@ function createPodcasts(d) {
     if (!VOICE_RE.test(voice)) throw bad('Pick a voice');
     const work = String(cfg().podcastWorkDir || '').trim();
     if (!work || !path.isAbsolute(work)) throw bad('Set podcastWorkDir in config.js on the computer first.', 409);
+    if (!fs.existsSync(work)) throw bad('The podcastWorkDir folder in config.js isn’t there.', 409);
     const key = `${src}:${id}`;
     if (reserved.has(key) || working().some((j) => j.key === key)) throw bad('That one is already being made.', 409);
     if (working().length + reserved.size >= MAX_JOBS) throw bad(`${MAX_JOBS} episodes are already being made. Try again when one is done.`, 429);
@@ -372,29 +433,42 @@ function createPodcasts(d) {
       const v = vs.voices.find((x) => x.id === voice);
       if (!v) throw bad('That voice isn’t available any more. Pick another.');
       const jobId = (now().toString(36) + crypto.randomBytes(4).toString('hex')).toLowerCase();
-      const slug = 'dispatch-' + jobId;
+      // Notion: the title the phone sent (from the search). Claude: the title read from the conversation itself.
       let title = str(b.title, 200), file = '';
       if (src === 'claude') {
-        const t = await withTimeout(d.readSource(kind, id), 60000, 'Reading the conversation took too long.');
-        if (!t || !Array.isArray(t.messages) || !t.messages.length) throw bad('Couldn’t read that conversation.', 502);
-        title = str(t.title, 200) || title;
+        const t = await withTimeout(kind === 'code' ? d.runClaude(pageReadCodeFull, id) : d.readSource(kind, id), 90000, 'Reading the conversation took too long.');
+        if (!t || t.error || !Array.isArray(t.messages) || !t.messages.length) throw bad('Couldn’t read that conversation.', 502);
+        title = str(t.title, 200) || (kind === 'code' ? 'Claude Code session' : 'Claude chat');
         fs.mkdirSync(sourcesDir(), { recursive: true });
         file = path.join(sourcesDir(), jobId + '.md');
-        fs.writeFileSync(file, asText(title, t.messages), { mode: 0o600 });
+        fs.writeFileSync(file, asText(title, t.messages, kind, !!t.truncated), { mode: 0o600 });
       }
+      const slug = slugFor(title, new Set(jobs.map((j) => j.slug)));
       const text = prompt({ src, id, file, title, voice, minutes, slug });
-      const name = 'Podcast: ' + safeTitle(title, 60);
-      const argv = ['--model', 'opus', '--effort', 'medium', '--permission-mode', 'auto', '--remote-control', name, text];
+      if (text.startsWith('-')) throw bad('Bad prompt', 500); // never read as an option (it starts with "Use the")
+      // Print mode: no console needed, and the process ends when the run does. Anything that would need a permission
+      // prompt is denied, since nobody is there to answer it.
+      const argv = ['-p', '--output-format', 'text', '--model', 'opus', '--effort', 'medium', '--permission-mode', 'auto', '--permission-prompts', 'none', text];
       const drop = new Set(['ANTHROPIC_API_KEY', 'WATCH_RELAY_SECRET', 'HUE_APP_KEY', secretEnv()]);
       const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !drop.has(k.toUpperCase()) && !drop.has(k)));
       const job = { id: jobId, key, title: title || 'Untitled', src, kind, sourceId: id, voice, voiceName: v.name, minutes, at: now(), status: 'working', note: 'Claude is writing and recording it.', episode: '', slug, file, pid: 0, exited: 0 };
+      // The run's output goes to a private log on this PC; the parent's copy of the handle is closed once it's passed on.
+      const runs = path.join(d.userData, 'podcast-runs');
+      fs.mkdirSync(runs, { recursive: true });
+      job.log = path.join(runs, jobId + '.log');
+      const fd = fs.openSync(job.log, 'a', 0o600);
       let child;
       try {
-        child = d.spawn(claudeExe(), argv, { cwd: work, env, shell: false, detached: true, stdio: 'ignore', windowsHide: false });
+        child = d.spawn(claudeExe(), argv, { cwd: work, env, shell: false, detached: true, stdio: ['ignore', fd, fd], windowsHide: true });
       } catch (e) { throw bad('Claude Code didn’t start on the computer: ' + str(e.message, 120), 500); }
+      finally { fs.closeSync(fd); }
       job.pid = child.pid || 0;
       children.set(jobId, child);
-      const ended = () => { children.delete(jobId); if (!job.exited) { job.exited = now(); saveJobs(); } };
+      const ended = () => {
+        children.delete(jobId);
+        if (!job.exited) { job.exited = now(); saveJobs(); }
+        checkNow(); // the episode is usually in the library by now; the grace covers a late publish
+      };
       child.on?.('exit', ended);
       child.on?.('error', (e) => { log(`podcast job ${jobId} spawn error ${e.code || ''}`); if (job.status === 'working') { Object.assign(job, { status: 'failed', note: 'Claude Code didn’t start on the computer.' }); } ended(); });
       child.unref?.();
@@ -466,4 +540,4 @@ function createPodcasts(d) {
   return { handle, settle, jobs: () => jobs, stop: () => { if (poll) clearInterval(poll); poll = null; } };
 }
 
-module.exports = { createPodcasts, pageSearchClaude, pageSearchCode, pageSearchNotion, EPISODE_RE };
+module.exports = { createPodcasts, pageSearchClaude, pageSearchCode, pageSearchNotion, pageReadCodeFull, slugFor, EPISODE_RE };

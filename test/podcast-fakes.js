@@ -42,6 +42,13 @@ function claudeRoute(opts = {}) {
         { uuid: CHAT_B, name: 'Bread baking', summary: 'sourdough', updated_at: '2026-12-02T10:00:00Z' },
       ]);
     }
+    // One Code session, read in two pages, newest first.
+    if (u === '/v1/code/sessions/session_01ABCDEFGHJKLMNOP') return reply(200, { response_shape: { title: 'Garden sensor firmware' } });
+    if (u.startsWith('/v1/code/sessions/session_01ABCDEFGHJKLMNOP/events?')) {
+      const ev = (type, content, n) => ({ event_type: type, sequence_num: String(n), payload: { message: { content } } });
+      if (!u.includes('cursor=')) return reply(200, { data: [ev('assistant', [{ type: 'text', text: 'Second answer.' }], 5), ev('user', 'Second question?', 4)], next_cursor: 'c2' });
+      if (u.includes('cursor=c2')) return reply(200, { data: [ev('assistant', [{ type: 'text', text: 'First answer.' }], 3), ev('user', [{ type: 'tool_result', content: 'x' }], 2), ev('user', 'First question?', 1)], next_cursor: null });
+    }
     if (u.startsWith('/v1/code/sessions?')) {
       if (opts.code === 'fail') return reply(500, {});
       return reply(200, { data: [

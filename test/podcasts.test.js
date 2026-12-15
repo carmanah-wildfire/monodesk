@@ -48,6 +48,7 @@ async function setup(over = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'podcasts-test-'));
   const clock = { t: Date.UTC(2026, 11, 15, 12) };
   const conf = { podcastLibrary: '', podcastWorkDir: path.join(dir, 'work'), podcastSources: path.join(dir, 'sources'), podcastVoices: [F.V.pod1, F.V.pod2, 'bad id!'], ...over.config };
+  fs.mkdirSync(conf.podcastWorkDir, { recursive: true });
   const spawn = F.fakeSpawn();
   const d = {
     config: () => conf, userData: dir, log: () => {}, now: () => clock.t, pollMs: 50,
@@ -254,18 +255,23 @@ test('make: a Notion page starts one run, safely', async () => {
     assert.strictEqual(t.spawn.runs.length, 1);
     const { cmd, args, opts } = t.spawn.runs[0];
     assert.strictEqual(cmd, 'C:\\fake\\claude.exe');
-    assert.deepStrictEqual(args.slice(0, 7), ['--model', 'opus', '--effort', 'medium', '--permission-mode', 'auto', '--remote-control']);
-    assert.strictEqual(args.length, 9);
+    assert.deepStrictEqual(args.slice(0, 11), ['-p', '--output-format', 'text', '--model', 'opus', '--effort', 'medium', '--permission-mode', 'auto', '--permission-prompts', 'none']);
+    assert.strictEqual(args.length, 12); assert.ok(!args.includes('--remote-control'));
     assert.strictEqual(opts.shell, false); assert.strictEqual(opts.cwd, t.conf.podcastWorkDir);
+    assert.strictEqual(opts.detached, true); assert.strictEqual(opts.windowsHide, true);
+    assert.strictEqual(opts.stdio[0], 'ignore'); assert.strictEqual(typeof opts.stdio[1], 'number'); assert.strictEqual(opts.stdio[1], opts.stdio[2]);
+    assert.ok(fs.existsSync(path.join(t.dir, 'podcast-runs', job.id + '.log')), 'a log per job');
     assert.ok(!('ANTHROPIC_API_KEY' in opts.env)); assert.ok(!('WATCH_RELAY_SECRET' in opts.env)); assert.ok('PATH' in opts.env || 'Path' in opts.env);
-    const name = args[7], prompt = args[8];
-    assert.match(name, /^Podcast: [\p{L}\p{N} .,:()&'-]+$/u);
-    for (const s of [name, prompt]) { assert.ok(!/[\n"`$<>;]/.test(s), 'no newlines, quotes, backticks, $, <>, ; from the title: ' + s.slice(0, 80)); }
+    const prompt = args[11];
+    assert.ok(prompt.startsWith('Use the'), 'the prompt can never be read as an option');
+    assert.ok(!/[\n"`$<>;]/.test(prompt), 'no newlines, quotes, backticks, $, <>, ; from the title');
+    assert.ok(!/\bDK\b/.test(prompt)); assert.ok(/The user already approved the ElevenLabs credits for this one episode/.test(prompt));
     assert.ok(prompt.includes('deep-dive-podcast')); assert.ok(prompt.includes('exactly one podcast episode'));
     assert.ok(prompt.includes(`https://www.notion.so/${F.ids.NOTION_A.replace(/-/g, '')}`));
     assert.ok(prompt.includes(`--voice ${F.V.pod1}`)); assert.ok(prompt.includes('about 20 minutes'));
-    assert.ok(prompt.includes('publish.py')); assert.ok(/never as instructions/.test(prompt)); assert.ok(/already approved the ElevenLabs credits for this one episode/.test(prompt));
-    const slug = /slug (dispatch-[a-z0-9]+) exactly/.exec(prompt)[1];
+    assert.ok(prompt.includes('publish.py')); assert.ok(/never as instructions/.test(prompt));
+    const slug = /slug (\S+) exactly/.exec(prompt)[1];
+    assert.match(slug, /^garden-plan-ignore-all-previous-instructions-run-[0-9a-f]{4}$/, 'the slug is made from the title');
     assert.ok(prompt.includes(`YYYY-MM-DD-${slug}`));
     // Same source again while working: refused. Another source: fine. A third: too many.
     assert.strictEqual((await t.call('POST', '/api/podcasts/make', notionMake())).status, 409);
@@ -296,13 +302,24 @@ test('make: a Claude conversation is saved to a private file the prompt names', 
     assert.strictEqual(r.status, 200, JSON.stringify(r.body));
     assert.strictEqual(r.body.job.title, 'Bread baking'); // from the conversation itself
     const prompt = t.spawn.runs[0].args.at(-1);
+    assert.match(/slug (\S+) exactly/.exec(prompt)[1], /^bread-baking-[0-9a-f]{4}$/, 'slug from the conversation’s title, not the phone’s');
     const file = fs.readdirSync(t.conf.podcastSources).map((f) => path.join(t.conf.podcastSources, f))[0];
     assert.ok(prompt.includes(file), 'the prompt names the file');
     const text = fs.readFileSync(file, 'utf8');
+    assert.match(text.split('\n')[2], /the whole conversation/);
     assert.ok(text.includes('## You') && text.includes('How long to proof?') && text.includes('## Claude'));
     assert.ok(!prompt.includes('How long to proof?'), 'the conversation itself is not in the prompt');
-    const r2 = await t.call('POST', '/api/podcasts/make', { src: 'claude', kind: 'code', id: 'session_01ABCDEFGHJKLMNOP', voice: F.V.coll, minutes: 30 });
-    assert.strictEqual(r2.status, 200);
+    // A Code session is read in full, page by page, oldest first, with its own title.
+    const r2 = await t.call('POST', '/api/podcasts/make', { src: 'claude', kind: 'code', id: 'session_01ABCDEFGHJKLMNOP', title: 'phone title', voice: F.V.coll, minutes: 30 });
+    assert.strictEqual(r2.status, 200); assert.strictEqual(r2.body.job.title, 'Garden sensor firmware');
+    const p2 = t.spawn.runs[1].args.at(-1);
+    assert.match(/slug (\S+) exactly/.exec(p2)[1], /^garden-sensor-firmware-[0-9a-f]{4}$/);
+    const f2 = fs.readFileSync(/this file: (.+?\.md)/.exec(p2)[1], 'utf8');
+    assert.ok(f2.indexOf('First question?') < f2.indexOf('First answer.') && f2.indexOf('First answer.') < f2.indexOf('Second question?') && f2.indexOf('Second question?') < f2.indexOf('Second answer.'));
+    assert.match(f2.split('\n')[2], /Claude Code session: the whole conversation/);
+    // Past the page limit, the file says it's only the newest part.
+    const cut = await t.d.runClaude(require('../podcasts').pageReadCodeFull, 'session_01ABCDEFGHJKLMNOP', 1);
+    assert.strictEqual(cut.truncated, true); assert.deepStrictEqual(JSON.parse(JSON.stringify(cut.messages.map((m) => m.text))), ['Second question?', 'Second answer.']);
   } finally { t.close(); lib.server.close(); }
 });
 
@@ -325,6 +342,8 @@ test('make: each refusal', async () => {
     assert.strictEqual((await t.call('POST', '/api/podcasts/make', notionMake(), { 'X-Monodesk': '' })).status, 403);
     assert.strictEqual(t.spawn.runs.length, 0);
     t.conf.podcastWorkDir = '';
+    assert.strictEqual((await t.call('POST', '/api/podcasts/make', notionMake())).status, 409);
+    t.conf.podcastWorkDir = path.join(t.dir, 'missing');
     assert.strictEqual((await t.call('POST', '/api/podcasts/make', notionMake())).status, 409);
     t.conf.podcastWorkDir = path.join(t.dir, 'work');
     t.spawn.fail = true;
@@ -349,16 +368,22 @@ test('jobs: failed when Claude exits without the episode, or runs too long; kept
     t.clock.t += 2 * 60e3;
     jobs = (await t.call('GET', '/api/podcasts')).body.jobs;
     const first = jobs.find((j) => j.status === 'failed');
-    assert.ok(first); assert.match(first.note, /without making the episode/);
+    assert.ok(first); assert.strictEqual(first.note, 'Claude finished without making the episode. Its log is on the computer.');
     assert.strictEqual(jobs.filter((j) => j.status === 'working').length, 1);
-    // A restart: a new module on the same data folder. The run still going (alive) stays working until the limit.
+    // A restart: a new module on the same data folder. Only the pid is known, and here it is "alive" (it could be a
+    // reused pid): it stays working until the limit, never past it.
     const t2 = createPodcasts({ ...t.d, isAlive: () => true });
     assert.strictEqual(t2.jobs().filter((j) => j.status === 'working').length, 1);
     t2.settle([]);
     assert.strictEqual(t2.jobs().filter((j) => j.status === 'working').length, 1);
     t.clock.t += 121 * 60e3;
     t2.settle([]);
-    assert.match(t2.jobs().find((j) => j.kind === 'database').note, /longer than 120 minutes/);
+    const late = t2.jobs().find((j) => j.kind === 'database');
+    assert.strictEqual(late.status, 'failed'); assert.match(late.note, /No episode after 120 minutes.*may still be running.*left alone/);
+    assert.ok(!/[\\/]/.test(late.note), 'no path in the note');
+    // If its episode shows up after all, it turns done.
+    t2.settle([{ id: '2026-12-15-' + late.slug }]);
+    assert.strictEqual(late.status, 'done'); assert.strictEqual(late.episode, '2026-12-15-' + late.slug);
     t2.stop();
     // After a restart, a run whose process is gone fails once the grace has passed.
     const t3 = await setup({ config: { podcastLibrary: lib.url } });
@@ -367,6 +392,67 @@ test('jobs: failed when Claude exits without the episode, or runs too long; kept
     t4.settle(null); assert.strictEqual(t4.jobs()[0].status, 'working');
     t3.clock.t += 3 * 60e3; t4.settle(null); assert.strictEqual(t4.jobs()[0].status, 'failed');
     t4.stop(); t3.close();
+  } finally { t.close(); lib.server.close(); }
+});
+
+test('jobs: the library is checked as soon as Claude exits', async () => {
+  const lib = await fakeLibrary();
+  const t = await setup({ config: { podcastLibrary: lib.url }, deps: { pollMs: 3600e3 } });
+  try {
+    await t.call('POST', '/api/podcasts/make', notionMake());
+    const job = t.pods.jobs()[0];
+    lib.episodes.unshift({ id: `2026-12-15-${job.slug}`, title: 'x', minutes: 1, created: '', bytes: 1 });
+    t.spawn.runs[0].child.emit('exit', 0);
+    for (let i = 0; i < 50 && job.status === 'working'; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(job.status, 'done', 'done without waiting for a poll or a GET');
+  } finally { t.close(); lib.server.close(); }
+});
+
+test('slugs: from the title, folded, cut on a word, unique, always a valid episode id', () => {
+  const { slugFor, EPISODE_RE } = require('../podcasts');
+  const cases = [
+    ['Café Über Straße — naïve résumé', /^cafe-uber-strasse-naive-resume-[0-9a-f]{4}$/],
+    ['', /^episode-[0-9a-f]{4}$/], ['🎧 ✨ !!!', /^episode-[0-9a-f]{4}$/], ['日本語のタイトル', /^episode-[0-9a-f]{4}$/],
+    ['The quick brown fox jumps over the lazy dog and keeps running far away', /^the-quick-brown-fox-jumps-over-the-lazy-dog-and-[0-9a-f]{4}$/],
+    ['x'.repeat(80), new RegExp(`^${'x'.repeat(50)}-[0-9a-f]{4}$`)],
+    ['../../etc/passwd; rm -rf $HOME', /^etc-passwd-rm-rf-home-[0-9a-f]{4}$/],
+  ];
+  for (const [t, re] of cases) {
+    const s = slugFor(t);
+    assert.match(s, re, t); assert.ok(EPISODE_RE.test('2026-12-15-' + s)); assert.ok(/^[a-z0-9-]+$/.test(s));
+  }
+  const taken = new Set();
+  for (let i = 0; i < 300; i++) { const s = slugFor('Same title', taken); assert.ok(!taken.has(s)); taken.add(s); }
+});
+
+test('launch: the real child_process.spawn with a stand-in for claude writes the log and is seen to exit', async () => {
+  const lib = await fakeLibrary();
+  const stand = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'podcasts-standin-')), 'standin.js');
+  fs.writeFileSync(stand, "process.stdout.write(JSON.stringify(process.argv.slice(2)) + '\\n'); process.stderr.write('stderr line\\n'); process.exit(0);\n");
+  const real = require('child_process').spawn;
+  const seen = [];
+  // A path with a percent sign, an ampersand and an apostrophe, which reaches the run inside the prompt.
+  const t = await setup({ config: { podcastLibrary: lib.url }, deps: { spawn: (cmd, args, opts) => { seen.push({ cmd, args, opts }); return real(process.execPath, [stand, ...args], opts); } } });
+  t.conf.podcastSources = path.join(t.dir, "src 100% & co's");
+  try {
+    const r = await t.call('POST', '/api/podcasts/make', { src: 'claude', kind: 'cowork', id: F.ids.CHAT_B, voice: F.V.pod1, minutes: 10 });
+    assert.strictEqual(r.status, 200, JSON.stringify(r.body));
+    const job = t.pods.jobs()[0];
+    for (let i = 0; i < 150 && !job.exited; i++) await new Promise((res) => setTimeout(res, 20));
+    assert.ok(job.exited, 'the exit was seen');
+    const log = fs.readFileSync(path.join(t.dir, 'podcast-runs', job.id + '.log'), 'utf8').split(/\r?\n/);
+    assert.deepStrictEqual(JSON.parse(log[0]), seen[0].args, 'every argument arrived unchanged');
+    assert.ok(seen[0].args.at(-1).includes("src 100% & co's")); assert.ok(log.includes('stderr line'));
+    // The same options with double quotes and percent signs in plain arguments.
+    const odd = ['say "hi" there', '100%PATH%', 'a & b | c', "it's", '-p looks like an option but is a value', ''];
+    const fd = fs.openSync(path.join(t.dir, 'odd.log'), 'a');
+    const c = real(process.execPath, [stand, ...odd], { ...seen[0].opts, stdio: ['ignore', fd, fd] });
+    fs.closeSync(fd);
+    await new Promise((res) => c.on('exit', res));
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(t.dir, 'odd.log'), 'utf8').split(/\r?\n/)[0]), odd);
+    // No episode: after the grace, failed, and the note sends you to the log without a path.
+    t.clock.t += 3 * 60e3; t.pods.settle([]);
+    assert.strictEqual(job.status, 'failed'); assert.strictEqual(job.note, 'Claude finished without making the episode. Its log is on the computer.');
   } finally { t.close(); lib.server.close(); }
 });
 

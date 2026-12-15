@@ -964,8 +964,8 @@ async function notionRun(fn, ...args) {
 const podcasts = require('./podcasts').createPodcasts({
   config, log, xi, xiVoices, spawn: require('child_process').spawn, userData: require('electron').app.getPath('userData'),
   runClaude: (fn, ...args) => run(view('api'), fn, ...args), runNotion: notionRun,
+  // A whole chat, along the branch that's showing (Code sessions are read by podcasts.js itself, all pages of them).
   readSource: async (kind, id) => {
-    if (kind === 'code') return run(view('api'), pageReadCode, id);
     if (!S.org) await refresh();
     return run(view('api'), pageReadChat, S.org, id);
   },
