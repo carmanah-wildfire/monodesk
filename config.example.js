@@ -23,4 +23,20 @@ window.MONODESK_CONFIG = {
   // Your private timeline (Paetra, China shipment and outreach in one view): paste its claude.ai artifact link and
   // a star-calendar tab appears after Google Calendar (Alt 7). Leave it '' and there's no tab.
   timelineUrl: '',
+
+  // Podcasts in Dispatch (off while podcastLibrary is ''). The address of a podcast server on this PC that serves
+  // /episodes, /audio/<id> and /state, e.g. 'http://127.0.0.1:8790'. Its secret is read from the environment variable
+  // named in podcastSecretEnv (this process, then your Windows user environment) and never goes to the phone.
+  podcastLibrary: '',
+  podcastSecretEnv: 'WATCH_RELAY_SECRET',
+  // "Make an episode" starts one Claude Code run (Opus, auto permission mode) in this folder, using a podcast skill.
+  // Leave it '' and Dispatch can list and play episodes but not make them.
+  podcastWorkDir: '',
+  // Where Claude conversations are saved as text for a run to read. '' = Monodesk's own data folder (podcast-sources).
+  podcastSources: '',
+  // ElevenLabs voice ids listed first as "Podcast voice"; the first is the default.
+  podcastVoices: [],
+  // Optional: the claude executable ('' = ~/.local/bin/claude.exe), and how long a run may take before it counts as failed.
+  podcastClaude: '',
+  podcastMakeLimitMinutes: 120,
 };

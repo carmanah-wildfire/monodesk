@@ -85,6 +85,14 @@ When Claude stops to ask a multiple-choice question (in Co-work or Claude Code),
 
 Every reply read in an ElevenLabs voice is saved as an MP3 in `%APPDATA%\Monodesk\readings` (the newest 200, up to 1 GB), for Dispatch's **Saved** list. Hearing one again, there or from its thread, costs nothing, even after Monodesk restarts.
 
+### Podcasts in Dispatch (optional, off by default)
+
+If you run a podcast server on this PC (one that serves `/episodes`, `/audio/<id>` and `/state` behind an `X-Relay-Secret` header), set `podcastLibrary` in config.js to its address and Dispatch gets a Podcasts screen: the episode list, playback with seeking (Range requests are passed through), and where you stopped, kept in step with the server. The secret is read from the environment variable named in `podcastSecretEnv` and never goes to the phone. With `podcastLibrary` empty, `/api/podcasts` answers `{enabled:false}` and the other podcast endpoints answer 404.
+
+To make a new episode from the phone, Dispatch searches your Claude chats and Code sessions and your Notion workspace (read only, through Monodesk's own sign-ins), you pick a voice (`podcastVoices` first, then voices used lately on your ElevenLabs account, then the `dispatch` collection) and a length, and Monodesk starts one Claude Code run in `podcastWorkDir` that uses a podcast skill. A Claude conversation is first saved as text in `podcastSources`. At most two runs at once, one per source; each shows as working, done (the episode is in the library) or failed. The list is kept in `%APPDATA%\Monodesk\podcast-jobs.json`.
+
+Tests: `node test/podcasts.test.js` (fake library, pages, ElevenLabs and Claude; nothing real is started).
+
 ## Claude can use Monodesk (MCP)
 
 `mcp/monodesk-mcp.js` is a small MCP server that lets Claude on this PC use Monodesk: read and send WhatsApp, and see and drive any tab (Gmail, Notion, Claude, WhatsApp, Google Calendar) like a browser. It works inside the apps that are already signed in, so nothing logs in anywhere new. Monodesk has to be running, with the app Claude needs awake.

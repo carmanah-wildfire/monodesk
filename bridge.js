@@ -948,6 +948,29 @@ async function importantMail(n) {
   return { items: (r.items || []).slice(0, max).map((e) => ({ from: /@/.test(String(e.from || '')) ? '' : String(e.from || ''), subject: String(e.subject || ''), when: String(e.when || '') })) };
 }
 
+/* ---------- podcasts (podcasts.js; off unless config.js has podcastLibrary) ---------- */
+// Notion search runs in a hidden window on the Notion tab's sign-in (persist:notion), on whichever Notion address it uses.
+let notionWin = null;
+async function notionRun(fn, ...args) {
+  if (!notionWin || notionWin.isDestroyed()) {
+    const app = (await require('electron').session.fromPartition('persist:notion').cookies.get({ url: 'https://app.notion.com' })).length > 0;
+    notionWin = new BrowserWindow({ show: false, width: 800, height: 600, webPreferences: { partition: 'persist:notion', backgroundThrottling: false, contextIsolation: true, nodeIntegration: false } });
+    notionWin.webContents.setAudioMuted(true);
+    notionWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    notionWin.loadURL((app ? 'https://app.notion.com' : 'https://www.notion.so') + '/robots.txt');
+  }
+  return run(notionWin, fn, ...args);
+}
+const podcasts = require('./podcasts').createPodcasts({
+  config, log, xi, xiVoices, spawn: require('child_process').spawn, userData: require('electron').app.getPath('userData'),
+  runClaude: (fn, ...args) => run(view('api'), fn, ...args), runNotion: notionRun,
+  readSource: async (kind, id) => {
+    if (kind === 'code') return run(view('api'), pageReadCode, id);
+    if (!S.org) await refresh();
+    return run(view('api'), pageReadChat, S.org, id);
+  },
+});
+
 /* ---------- HTTP ---------- */
 function send(res, code, body, type = 'application/json; charset=utf-8') {
   res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
@@ -1044,6 +1067,8 @@ async function handle(req, res) {
       return send(res, e.status >= 400 && e.status < 600 ? e.status : 500, { error: e.message || 'Something went wrong' });
     }
   }
+  // Podcasts: writes passed the X-Monodesk check above; audio is a plain GET, as an <audio> element can't add headers.
+  if (url.pathname === '/api/podcasts' || url.pathname.startsWith('/api/podcasts/')) return podcasts.handle(req, res, url);
   S.lastAsk = Date.now();
   try {
     if (req.method === 'GET' && url.pathname === '/api/threads') {
